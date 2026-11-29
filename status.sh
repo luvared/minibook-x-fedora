@@ -65,3 +65,45 @@ if [[ -n $info ]]; then
 else
 	note "panel mode" "run with sudo to read it"
 fi
+
+echo
+echo "Rotation animation"
+ext_uuid=rotation-animation@minibook-x-fedora
+ext_dir=/usr/local/share/gnome-shell/extensions/$ext_uuid
+user=${SUDO_USER:-$(id -un)}
+uid=$(id -u "$user")
+bus=unix:path=/run/user/$uid/bus
+if [[ $EUID -eq 0 ]]; then
+	as_user=(runuser -u "$user" -- env -C / DBUS_SESSION_BUS_ADDRESS="$bus")
+else
+	as_user=(env DBUS_SESSION_BUS_ADDRESS="$bus")
+fi
+if [[ -f $ext_dir/metadata.json ]]; then
+	ok "extension" "installed in $ext_dir"
+else
+	note "extension" "not installed (optional)"
+fi
+if [[ $user != root && -S /run/user/$uid/bus ]]; then
+	enabled=$("${as_user[@]}" gsettings get org.gnome.shell enabled-extensions 2>/dev/null)
+	ext_info=$("${as_user[@]}" gnome-extensions info "$ext_uuid" 2>/dev/null)
+	state=$(sed -n 's/^ *State: //p' <<<"$ext_info")
+	path=$(sed -n 's/^ *Path: //p' <<<"$ext_info")
+	if [[ -n $path && $path != "$ext_dir" ]]; then
+		if [[ ! -d $path ]]; then
+			note "copy in use" "$path (deleted; the installed one loads at the next login)"
+		elif [[ -f $ext_dir/metadata.json ]]; then
+			bad "copy in use" "$path (it hides the installed one)"
+		else
+			note "copy in use" "$path"
+		fi
+	fi
+	if [[ $enabled != *"'$ext_uuid'"* ]]; then
+		[[ -f $ext_dir/metadata.json ]] && note "for $user" "not enabled (Extensions app, or: gnome-extensions enable $ext_uuid)"
+	elif [[ $state == ACTIVE ]]; then
+		ok "for $user" "enabled and running"
+	elif [[ -z $state ]]; then
+		note "for $user" "enabled, starts at the next login"
+	else
+		bad "for $user" "enabled but $state (see: journalctl -b /usr/bin/gnome-shell | grep -i rotation)"
+	fi
+fi

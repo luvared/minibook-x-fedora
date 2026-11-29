@@ -3,8 +3,9 @@
 One script that sets up a Chuwi MiniBook X running Fedora Workstation (GNOME)
 as a proper convertible: upright screen from the boot logo on, automatic
 rotation, tablet mode that switches the keyboard and its light off, correct
-orientation after suspend, and optionally the panel at **90 Hz** instead of
-50 Hz.
+orientation after suspend, optionally the panel at **90 Hz** instead of
+50 Hz, and optionally an animated screen rotation (the picture turns and fades
+instead of switching at once).
 
 It is meant for a fresh install: run it once and the machine is set up again.
 It is safe to run again at any time (for example after a kernel update); steps
@@ -21,14 +22,16 @@ curl -L https://github.com/luvared/minibook-x-fedora/archive/refs/heads/main.tar
 sudo ./minibook-x-fedora-main/install.sh
 ```
 
-The script shows what it will do and asks before switching to 90 Hz. To install
-everything including 90 Hz without questions:
+The script shows what it will do and asks about the two options (90 Hz, off by
+default, and the rotation animation, on by default). To install everything
+including 90 Hz without questions:
 
 ```sh
 sudo ./minibook-x-fedora-main/install.sh --all
 ```
 
-Then reboot. In GNOME, Settings > Displays > Scale 150% suits the 10.5" screen.
+Then reboot (or, if only the rotation animation changed, log out and back in).
+In GNOME, Settings > Displays > Scale 150% suits the 10.5" screen.
 
 Check what is installed and active:
 
@@ -36,7 +39,8 @@ Check what is installed and active:
 sudo minibook-x-status
 ```
 
-Remove everything (back to 50 Hz, rotated screen, no tablet mode):
+Remove everything (back to 50 Hz, rotated screen, no tablet mode, no
+animation):
 
 ```sh
 sudo ./minibook-x-fedora-main/uninstall.sh
@@ -166,6 +170,57 @@ is missing or invalid, i915 falls back to the factory table by itself.
 
 You can inspect any VBT with `sudo minibook-x-vbt info`.
 
+### Rotation animation (optional)
+
+GNOME switches to the new orientation at once. The
+`rotation-animation@minibook-x-fedora` GNOME Shell extension animates it
+instead: the old picture turns from its old angle to upright and shrinks to
+fit while it fades out over black, revealing the new layout (450 ms). Leaving
+tablet mode is animated as well.
+
+Mutter applies a rotation as soon as the accelerometer reports it, so by the
+time the shell hears about it the old picture is already gone. The extension
+therefore keeps mutter's own auto-rotation locked
+(`org.gnome.settings-daemon.peripherals.touchscreen orientation-lock`) and
+watches the accelerometer itself. On every turn it takes a snapshot of the
+screen, covers the screen with it, unlocks mutter just long enough for mutter
+to rotate exactly as it normally would, locks it again and animates the
+snapshot away. It only does this in tablet mode, which is the only time GNOME
+rotates the screen.
+
+What stays the same:
+
+- The Auto Rotate button in the quick settings and the "Lock Screen Rotation"
+  search result work as before. While the extension is enabled they store your
+  choice in the extension's own settings, and the system setting gets it back
+  when the extension is disabled.
+- The lock screen has no animation: GNOME disables extensions there and
+  rotates by itself.
+- Turning the extension off in the Extensions app gives everything back to
+  GNOME at once.
+
+It needs GNOME 51 (Fedora 45). The installer skips it on other versions.
+The installer installs it for all users in
+`/usr/local/share/gnome-shell/extensions/` and enables it for the user who ran
+`sudo`. It starts at the next login. Other users can enable it in the
+Extensions app.
+
+Settings (as your user):
+
+```sh
+ext=/usr/local/share/gnome-shell/extensions/rotation-animation@minibook-x-fedora/schemas
+gsettings --schemadir "$ext" set org.gnome.shell.extensions.rotation-animation duration 600
+gsettings --schemadir "$ext" set org.gnome.shell.extensions.rotation-animation invert-direction true
+```
+
+`duration` is in milliseconds (0-3000). `invert-direction` turns the picture
+the other way round. `panel-offset` is learned by itself after the first turn
+(3 on this panel).
+
+If the extension folder is ever deleted by hand while the extension is
+enabled, Auto Rotate may look switched off at the next login: switch it on
+again in the quick settings.
+
 ## Files
 
 | Path | What |
@@ -180,6 +235,7 @@ You can inspect any VBT with `sudo minibook-x-vbt info`.
 | `/usr/src/minibook-x-tablet-1.1/` | DKMS module source |
 | `/usr/lib/firmware/minibook-x/` | patched and factory VBT (90 Hz only) |
 | `/etc/dracut.conf.d/minibook-x-vbt.conf` | puts the VBT in the initramfs (90 Hz only) |
+| `/usr/local/share/gnome-shell/extensions/rotation-animation@minibook-x-fedora/` | rotation animation (optional) |
 
 ## Related projects
 

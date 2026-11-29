@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.rotation-animation"
+          path="/org/gnome/shell/extensions/rotation-animation/">
+    <key name="orientation-locked" type="b">
+      <default>false</default>
+      <summary>Auto-rotation locked by the user</summary>
+      <description>The state of the Auto Rotate quick toggle while the extension is enabled. While enabled, the extension keeps org.gnome.settings-daemon.peripherals.touchscreen orientation-lock set to true so that mutter does not rotate on its own, and it writes this value back there when it is disabled.</description>
+    </key>
+    <key name="managing" type="b">
+      <default>false</default>
+      <summary>Internal: the extension currently owns the system orientation-lock key</summary>
+    </key>
+    <key name="panel-offset" type="i">
+      <range min="-1" max="3"/>
+      <default>-1</default>
+      <summary>Quarter turns between the sensor orientation and the logical transform</summary>
+      <description>Learned after the first animated rotation; -1 means not known yet. It is 0 on most devices and 3 on panels mounted "right side up" such as the Chuwi MiniBook X.</description>
+    </key>
+    <key name="duration" type="i">
+      <range min="0" max="3000"/>
+      <default>450</default>
+      <summary>Animation duration in milliseconds</summary>
+    </key>
+    <key name="invert-direction" type="b">
+      <default>false</default>
+      <summary>Turn the snapshot the other way round</summary>
+    </key>
+  </schema>
+</schemalist>

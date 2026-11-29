@@ -4,7 +4,7 @@
 # Chuwi MiniBook X fixes for Fedora: install or update everything.
 # Safe to run again: steps that are already done are left alone.
 #
-#   sudo ./install.sh           ask before installing; ask about 90 Hz
+#   sudo ./install.sh           ask before installing; ask about the options
 #   sudo ./install.sh --all     everything including 90 Hz, no questions
 #
 # See README.md for what each step does, and uninstall.sh to undo it all.
@@ -19,28 +19,39 @@ ORIENTATION_ARGS=(video=DSI-1:panel_orientation=right_side_up
                   video=Unknown-1:panel_orientation=right_side_up)
 DKMS_NAME=minibook-x-tablet
 DKMS_VER=1.1
+EXT_UUID=rotation-animation@minibook-x-fedora
+EXT_DIR=/usr/local/share/gnome-shell/extensions/$EXT_UUID
+EXT_SCHEMA=org.gnome.shell.extensions.rotation-animation
 
 want_90hz=ask
+want_anim=ask
 assume_yes=0
 reboot_needed=0
+relogin_needed=0
 
 usage() {
 	cat <<EOF
 Usage: sudo $0 [options]
 
-  --all        install everything, including 90 Hz, without asking
-  --90hz       also switch the panel to 90 Hz
-  --no-90hz    do not switch the panel to 90 Hz (an existing 90 Hz setup is kept)
-  --yes        do not ask for confirmation
-  -h, --help   show this help
+  --all                    install everything, including 90 Hz, without asking
+  --90hz                   also switch the panel to 90 Hz
+  --no-90hz                do not switch the panel to 90 Hz
+                           (an existing 90 Hz setup is kept)
+  --rotation-animation     install the rotation animation (the default)
+  --no-rotation-animation  do not install the rotation animation
+                           (an existing one is kept)
+  --yes                    do not ask (90 Hz is only added with --90hz)
+  -h, --help               show this help
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
 	case $1 in
-	--all) want_90hz=yes; assume_yes=1 ;;
+	--all) want_90hz=yes; want_anim=yes; assume_yes=1 ;;
 	--90hz) want_90hz=yes ;;
 	--no-90hz) want_90hz=no ;;
+	--rotation-animation) want_anim=yes ;;
+	--no-rotation-animation) want_anim=no ;;
 	--yes|-y) assume_yes=1 ;;
 	-h|--help) usage; exit 0 ;;
 	*) echo "Unknown option: $1" >&2; usage >&2; exit 64 ;;
@@ -75,6 +86,22 @@ remove_file() {
 	if [[ -e $1 ]]; then rm -rf "$1"; info "removed $1"; fi
 }
 
+# The desktop user who ran sudo, for the per-user GNOME settings.
+session_user=${SUDO_USER:-}
+if [[ -z $session_user && -n ${PKEXEC_UID:-} ]]; then session_user=$(id -nu "$PKEXEC_UID"); fi
+[[ $session_user == root ]] && session_user=""
+
+# as_session_user CMD...: run CMD as that user on their session bus.
+# Fails without running anything when they have no session.
+as_session_user() {
+	local uid
+	[[ -n $session_user ]] || return 1
+	uid=$(id -u "$session_user")
+	[[ -S /run/user/$uid/bus ]] || return 1
+	runuser -u "$session_user" -- env -C / XDG_RUNTIME_DIR="/run/user/$uid" \
+		DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$@"
+}
+
 # ---------------------------------------------------------------- checks
 
 [[ $EUID -eq 0 ]] || die "run as root: sudo $0 $*"
@@ -99,6 +126,7 @@ This installs:
   - tablet mode (hinge angle), which also switches off the keyboard and its light
   - correct screen orientation after suspend
   - optionally: the panel at 90 Hz instead of 50 Hz
+  - optionally: an animated screen rotation in GNOME (turn and fade)
 EOF
 
 ask "Continue?" y || exit 0
@@ -119,6 +147,19 @@ if [[ $want_90hz == ask ]]; then
   50 Hz) and run uninstall.sh. README.md explains the other ways back.
 EOF
 	if ask "Switch the panel to 90 Hz?" n; then want_90hz=yes; else want_90hz=no; fi
+fi
+
+[[ $want_anim == ask && $assume_yes -eq 1 ]] && want_anim=yes
+if [[ $want_anim == ask ]]; then
+	cat <<EOF
+
+Rotation animation (optional)
+  A GNOME Shell extension: when the screen rotates, the old picture turns
+  and fades into the new one instead of switching at once. Auto Rotate in
+  the quick settings works as before, and the extension can be switched off
+  at any time in the Extensions app.
+EOF
+	if ask "Install the rotation animation?" y; then want_anim=yes; else want_anim=no; fi
 fi
 
 # ---------------------------------------------------------------- 1. packages
@@ -268,11 +309,60 @@ elif [[ -n $current_vbt_arg ]]; then
 	info "kept as it is ($current_vbt_arg). uninstall.sh removes it."
 fi
 
+# ---------------------------------------------------------------- 7. rotation animation
+
+ext_src=$SRC/gnome-shell/$EXT_UUID
+if [[ $want_anim == yes ]]; then
+	step "Rotation animation (GNOME Shell extension)"
+	shell_ver=$(gnome-shell --version 2>/dev/null | grep -o '[0-9]\+' | head -n 1 || true)
+	supported=$(python3 -I -c 'import json, sys; print(" ".join(json.load(open(sys.argv[1]))["shell-version"]))' "$ext_src/metadata.json")
+	if [[ -z $shell_ver ]]; then
+		warn "GNOME Shell is not installed, so the rotation animation was skipped."
+	elif [[ " $supported " != *" $shell_ver "* ]]; then
+		warn "the rotation animation is made for GNOME $supported and this is GNOME $shell_ver, so it was skipped."
+	else
+		ext_changed=0
+		install_file "$ext_src/extension.js" "$EXT_DIR/extension.js" 0644 && ext_changed=1
+		install_file "$ext_src/metadata.json" "$EXT_DIR/metadata.json" 0644 && ext_changed=1
+		install_file "$ext_src/schemas/$EXT_SCHEMA.gschema.xml" "$EXT_DIR/schemas/$EXT_SCHEMA.gschema.xml" 0644 && ext_changed=1
+		if [[ $ext_changed -eq 1 || ! -f $EXT_DIR/schemas/gschemas.compiled ]]; then
+			glib-compile-schemas "$EXT_DIR/schemas"
+		fi
+		if [[ $ext_changed -eq 1 ]]; then
+			relogin_needed=1
+		else
+			info "already up to date"
+		fi
+
+		# A copy in the user's own extension folder would be loaded instead.
+		if [[ -n $session_user ]]; then
+			home=$(getent passwd "$session_user" | cut -d: -f6)
+			old=$home/.local/share/gnome-shell/extensions/$EXT_UUID
+			if [[ -d $old ]]; then
+				warn "$old is loaded instead of the copy installed here."
+				warn "Delete that folder, then log out and back in."
+			fi
+		fi
+
+		if result=$(as_session_user python3 -I - enable "$EXT_UUID" <"$SRC/lib/gnome_ext.py" 2>&1); then
+			info "$result for $session_user"
+			[[ $result == enabled ]] && relogin_needed=1
+		else
+			info "To turn it on, log in to GNOME and run: gnome-extensions enable $EXT_UUID"
+		fi
+	fi
+elif [[ -d $EXT_DIR ]]; then
+	step "Rotation animation"
+	info "kept as it is. uninstall.sh removes it."
+fi
+
 # ---------------------------------------------------------------- done
 
 step "Done"
 if [[ $reboot_needed -eq 1 ]]; then
 	info "Reboot to finish (the orientation and refresh rate are set at boot)."
+elif [[ $relogin_needed -eq 1 ]]; then
+	info "Log out and back in to start the rotation animation."
 else
 	info "Everything is active. No reboot needed."
 fi

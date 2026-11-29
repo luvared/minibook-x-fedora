@@ -11,6 +11,8 @@ set -euo pipefail
 
 SRC=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 DKMS_NAME=minibook-x-tablet
+EXT_UUID=rotation-animation@minibook-x-fedora
+EXT_DIR=/usr/local/share/gnome-shell/extensions/$EXT_UUID
 
 assume_yes=0
 case ${1:-} in
@@ -23,16 +25,47 @@ step() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 info() { printf '    %s\n' "$*"; }
 remove_file() { if [[ -e $1 || -L $1 ]]; then rm -rf "$1"; info "removed $1"; fi; }
 
+# The desktop user who ran sudo, for the per-user GNOME settings.
+session_user=${SUDO_USER:-}
+if [[ -z $session_user && -n ${PKEXEC_UID:-} ]]; then session_user=$(id -nu "$PKEXEC_UID"); fi
+[[ $session_user == root ]] && session_user=""
+
+# as_session_user CMD...: run CMD as that user on their session bus.
+# Fails without running anything when they have no session.
+as_session_user() {
+	local uid
+	[[ -n $session_user ]] || return 1
+	uid=$(id -u "$session_user")
+	[[ -S /run/user/$uid/bus ]] || return 1
+	runuser -u "$session_user" -- env -C / XDG_RUNTIME_DIR="/run/user/$uid" \
+		DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$@"
+}
+
 [[ $EUID -eq 0 ]] || { echo "Run as root: sudo $0" >&2; exit 1; }
 
 if [[ $assume_yes -eq 0 ]]; then
 	cat <<EOF
 This removes the Chuwi MiniBook X fixes: screen orientation, accelerometer
-settings, tablet mode, the suspend fix and the 90 Hz panel setting.
+settings, tablet mode, the suspend fix, the 90 Hz panel setting and the
+rotation animation.
 After the reboot the screen will be rotated and the panel back at 50 Hz.
 EOF
 	read -r -p "Continue? [y/N] " reply </dev/tty || reply=""
 	[[ $reply == [yY]* ]] || exit 0
+fi
+
+step "Rotation animation"
+if [[ -d $EXT_DIR ]]; then
+	# Switch it off first: the running shell then hands auto-rotation back.
+	if result=$(as_session_user python3 -I - disable "$EXT_UUID" "$EXT_DIR/schemas" <"$SRC/lib/gnome_ext.py" 2>&1); then
+		info "$result for $session_user"
+	else
+		info "If Auto Rotate is off at the next login, switch it on again in the quick settings."
+	fi
+	remove_file "$EXT_DIR"
+	rmdir /usr/local/share/gnome-shell/extensions /usr/local/share/gnome-shell 2>/dev/null || true
+else
+	info "not installed"
 fi
 
 step "Services"

@@ -1,0 +1,11 @@
+{
+  "uuid": "rotation-animation@minibook-x-fedora",
+  "name": "Rotation Animation",
+  "description": "Animates automatic screen rotation with a smooth turn and cross-fade. While enabled it drives auto-rotation itself (mutter still applies the rotation), and the Auto Rotate quick toggle keeps working as before.",
+  "shell-version": [
+    "51"
+  ],
+  "settings-schema": "org.gnome.shell.extensions.rotation-animation",
+  "version-name": "1.0",
+  "url": "https://github.com/luvared/minibook-x-fedora"
+}
