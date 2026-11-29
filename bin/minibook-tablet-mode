@@ -20,6 +20,17 @@ Geometry (chip axes, "axis pointing up reads +g"):
         -z points up, so -x points to the front (proper rotation).
         (The ACPI GMTR/PARB matrix diag(1,-1,-1) does not match the measurements.)
   angle = atan2(-Bz, -Bx) - atan2(-Lz, -Lx)  (0 = closed, 180 = flat, 360 = tablet)
+
+Keys held while entering tablet mode (seen with libinput 1.32): when libinput
+suspends the keyboard for tablet mode, it unpairs it from the touchpad first and
+only then releases the keys that are still down. The touchpad never sees those
+releases, so its disable-while-typing logic thinks a key stays down for ever:
+back in laptop mode, the first key press disables the touchpad (clicks still
+work, the pointer does not move) until the touchpad is added again. Folding the
+machine easily presses a key, so this service waits until no key of the
+built-in keyboard is down before it switches tablet mode on. If a key stays
+down, it switches anyway and resets the touchpad (driver rebind, so libinput
+adds it again with a clean state) when tablet mode ends.
 """
 
 import fcntl
@@ -52,6 +63,14 @@ UI_DEV_DESTROY = 0x5502
 EV_SYN, EV_SW = 0x00, 0x05
 SYN_REPORT, SW_TABLET_MODE = 0x00, 0x01
 BUS_HOST = 0x19
+BUS_I8042 = 0x11
+KEY_BYTES = 96                          # KEY_CNT / 8
+EVIOCGKEY = (2 << 30) | (KEY_BYTES << 16) | (ord("E") << 8) | 0x18
+QWERTY_MASK = sum(1 << k for k in range(16, 26))   # KEY_Q..KEY_P: a real keyboard
+
+KEYS_SETTLE_S = 0.1         # no key down for this long before tablet mode on
+KEYS_MAX_WAIT_S = 1.0       # then switch anyway and reset the touchpad later
+UDEV_DB = "/run/udev/data"
 
 
 def log(msg):
@@ -180,6 +199,112 @@ def fw_set(on):
         log("Warning: could not set the firmware tablet mode (%s)" % e)
 
 
+def internal_keyboards():
+    """evdev nodes of the built-in (i8042) keyboard, the one libinput pairs with
+    the touchpad for disable-while-typing."""
+    nodes = []
+    for ev in glob.glob("/sys/class/input/event*"):
+        try:
+            if int(read(os.path.join(ev, "device/id/bustype")), 16) != BUS_I8042:
+                continue
+            words = read(os.path.join(ev, "device/capabilities/key")).split()
+            if not words or int(words[-1], 16) & QWERTY_MASK != QWERTY_MASK:
+                continue
+        except (OSError, ValueError):
+            continue
+        nodes.append("/dev/input/" + os.path.basename(ev))
+    return nodes
+
+
+def keys_held(nodes):
+    """True if any key of these keyboards is down (kernel state). Which keys
+    are down is not looked at or logged."""
+    for node in nodes:
+        try:
+            fd = os.open(node, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        except OSError:
+            continue
+        try:
+            buf = bytearray(KEY_BYTES)
+            fcntl.ioctl(fd, EVIOCGKEY, buf)
+            if any(buf):
+                return True
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+    return False
+
+
+def wait_keys_released(nodes):
+    """Wait until no key has been down for KEYS_SETTLE_S, so libinput has also
+    seen the releases. False if keys were still down after KEYS_MAX_WAIT_S."""
+    end = time.monotonic() + KEYS_MAX_WAIT_S
+    quiet_since = None
+    while True:
+        now = time.monotonic()
+        if keys_held(nodes):
+            quiet_since = None
+        elif quiet_since is None:
+            quiet_since = now
+        elif now - quiet_since >= KEYS_SETTLE_S:
+            return True
+        if now >= end:
+            return False
+        time.sleep(0.02)
+
+
+def touchpad_i2c_devices():
+    """The i2c devices (with a driver bound) behind the touchpads."""
+    found = set()
+    for ev in glob.glob("/sys/class/input/event*"):
+        try:
+            with open(os.path.join(UDEV_DB, "c" + read(os.path.join(ev, "dev")))) as f:
+                if "E:ID_INPUT_TOUCHPAD=1" not in f.read().splitlines():
+                    continue
+        except OSError:
+            continue
+        dev = os.path.realpath(os.path.join(ev, "device"))
+        while dev.startswith("/sys/devices/"):
+            if (os.path.realpath(os.path.join(dev, "subsystem")).endswith("/bus/i2c")
+                    and os.path.exists(os.path.join(dev, "driver"))):
+                found.add(dev)
+                break
+            dev = os.path.dirname(dev)
+    return sorted(found)
+
+
+def reset_touchpad():
+    """Rebind the touchpad driver, so libinput removes the touchpad and adds it
+    again with a clean state."""
+    devices = touchpad_i2c_devices()
+    err = None
+    if not devices:
+        log("No i2c touchpad found to reset")
+    for dev in devices:
+        name = os.path.basename(dev)
+        driver = os.path.realpath(os.path.join(dev, "driver"))
+        try:
+            with open(os.path.join(driver, "unbind"), "w") as f:
+                f.write(name)
+        except OSError as e:
+            log("Could not reset the touchpad %s: %s" % (name, e))
+            continue
+        for attempt in range(5):
+            time.sleep(0.3 if attempt == 0 else 1.0)
+            try:
+                with open(os.path.join(driver, "bind"), "w") as f:
+                    f.write(name)
+                log("Touchpad %s reset" % name)
+                break
+            except OSError as e:
+                if os.path.exists(os.path.join(dev, "driver")):
+                    break       # bound again by someone else
+                err = e
+        else:
+            log("Could not bind the touchpad %s again: %s" % (name, err))
+
+
 def write_state(text):
     try:
         os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
@@ -205,6 +330,7 @@ def main():
     signal.signal(signal.SIGINT, lambda *_: stop.append(1))
 
     candidate, count = None, 0
+    reset_pending = False
     try:
         while not stop:
             try:
@@ -223,9 +349,23 @@ def main():
                 count = count + 1 if want == candidate else 1
                 candidate = want
                 if count >= STABLE_SAMPLES:
-                    sw.set(want)
+                    if want:
+                        # See "Keys held while entering tablet mode" above.
+                        keyboards = internal_keyboards()
+                        released = wait_keys_released(keyboards)
+                        sw.set(True)
+                        if not released or keys_held(keyboards):
+                            reset_pending = True
+                    else:
+                        sw.set(False)
                     fw_set(want)
                     log("%s (angle %.0f)" % ("Tablet mode" if want else "Laptop mode", angle))
+                    if want and reset_pending:
+                        log("A key was down when tablet mode started: "
+                            "the touchpad will be reset when it ends")
+                    if not want and reset_pending:
+                        reset_touchpad()
+                        reset_pending = False
                     count = 0
             else:
                 candidate, count = None, 0

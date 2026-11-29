@@ -107,6 +107,15 @@ Tablet mode starts past about 200 degrees and ends below 185 degrees. It also
 covers the screen folded fully back. Readings are ignored while the hinge is
 vertical, because the angle cannot be measured then.
 
+Folding the machine often presses a key, and libinput 1.32 (the version in
+Fedora 45) has a bug there. If a key is down when libinput switches the
+keyboard off for tablet mode, the touchpad keeps thinking that key is down.
+Back in laptop mode, the first key press then disables the touchpad for good:
+clicks still work, but the pointer does not move. So the service waits until
+no key is down (at most 1 second) before it switches tablet mode on. If a key
+is still down, it switches anyway and resets the touchpad when tablet mode
+ends. The touchpad is then gone for about half a second.
+
 To switch the keyboard and its backlight off, the service calls the firmware
 method `\_SB.ACMK.LTSM`, the same one the Windows driver uses. That method sets
 the EC so the keyboard is disconnected. Nothing in Linux calls it, so a tiny
