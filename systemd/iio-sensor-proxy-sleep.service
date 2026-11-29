@@ -1,0 +1,22 @@
+# Chuwi MiniBook X: keep the screen from coming back rotated after resume.
+#
+# iio-sensor-proxy keeps the last computed orientation while the lid is almost
+# flat or closed, and the MXC4005 accelerometer returns garbage for about
+# 250 ms after the reset the driver does on resume. Stop the proxy before
+# sleeping and start it fresh (with no previous orientation) half a second
+# after waking up, once the sensor has settled.
+
+[Unit]
+Description=Pause iio-sensor-proxy during suspend (correct orientation on resume)
+Before=sleep.target
+StopWhenUnneeded=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/systemctl stop iio-sensor-proxy.service
+ExecStop=/usr/bin/sleep 0.5
+ExecStop=/usr/bin/systemctl start --no-block iio-sensor-proxy.service
+
+[Install]
+WantedBy=sleep.target

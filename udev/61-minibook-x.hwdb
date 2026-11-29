@@ -1,0 +1,12 @@
+# Chuwi MiniBook X: display accelerometer (MXC4005, ACPI MDA6655).
+#
+# The DSI panel is mounted in portrait (1200x1920 native) and the kernel is told
+# so with video=DSI-1:panel_orientation=right_side_up. GNOME (mutter) reads the
+# accelerometer orientation relative to the NATIVE panel, and the MXC4005 is
+# aligned with the panel, so the right mount matrix is the identity. In laptop
+# pose iio-sensor-proxy reports "right-up", which mutter turns into a correct
+# landscape picture. This entry only pins the identity so that no other matrix
+# (for example 0,-1,0;1,0,0, which rotates the picture 90 degrees too far in
+# tablet mode) is applied.
+sensor:modalias:acpi:MDA6655*:dmi:*:svnCHUWIInnovationAndTechnology*:pnMiniBookX:*
+ ACCEL_MOUNT_MATRIX=1, 0, 0; 0, 1, 0; 0, 0, 1

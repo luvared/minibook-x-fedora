@@ -1,0 +1,162 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Patch the Chuwi MiniBook X Video BIOS Table (VBT) so the panel runs at 90 Hz.
+
+The firmware drives the 1200x1920 DSI panel at 50 Hz. The i915 driver can load
+a replacement VBT from /usr/lib/firmware (kernel parameter i915.vbt_firmware=),
+so the refresh rate can be raised without touching the BIOS.
+
+This tool applies exactly one tested timing ("90a") and nothing else:
+
+  stock: 136887 kHz, h 1200/40/12/16 (htotal 1268), v 1920/205/2/32 (vtotal 2159) = 50.0 Hz
+  90 Hz: 227673 kHz, h 1200/40/12/16 (htotal 1268), v 1920/41/2/32  (vtotal 1995) = 90.0 Hz
+
+Only the vertical front porch is shortened (205 -> 41 lines) and the pixel
+clock raised. The horizontal timing, vsync and vertical back porch are left as
+the panel expects. Compared with raising only the pixel clock (246394 kHz), the
+DSI link runs about 8 % slower (about 1366 instead of 1478 Mbit/s per lane).
+
+The tool refuses to write anything unless the panel's timing entry matches the
+stock (or the already patched) values exactly.
+
+Usage:
+  minibook-x-vbt info  [VBT]          show what the VBT contains
+  minibook-x-vbt patch INPUT OUTPUT   write a 90 Hz copy of INPUT to OUTPUT
+
+VBT defaults to the one i915 is using, read from debugfs.
+"""
+
+import glob
+import os
+import struct
+import sys
+
+# Fields of a Generic DTD entry (VBT block 58) that define the timing:
+# pixel clock (kHz), hactive, hblank, hfront, hsync, vactive, vblank, vfront, vsync
+STOCK = (136887, 1200, 68, 40, 12, 1920, 239, 205, 2)
+PATCHED = (227673, 1200, 68, 40, 12, 1920, 75, 41, 2)
+
+DTD_FMT = "<IHHHHHHHH"          # first 20 bytes of struct generic_dtd_entry
+BDB_LVDS_OPTIONS = 40
+BDB_MIPI_SEQUENCE = 53
+BDB_GENERIC_DTD = 58
+
+
+class VbtError(Exception):
+    pass
+
+
+def default_vbt():
+    paths = sorted(glob.glob("/sys/kernel/debug/dri/*/i915_vbt"))
+    if not paths:
+        raise VbtError("cannot find i915_vbt in debugfs (is debugfs mounted, and is i915 loaded?)")
+    return paths[0]
+
+
+def describe(t):
+    pclk, ha, hb, hfp, hs, va, vb, vfp, vs = t
+    ht, vt = ha + hb, va + vb
+    return ("%d kHz, h %d/%d/%d/%d (htotal %d), v %d/%d/%d/%d (vtotal %d) = %.3f Hz"
+            % (pclk, ha, hfp, hs, hb - hfp - hs, ht, va, vfp, vs, vb - vfp - vs, vt,
+               pclk * 1000.0 / (ht * vt)))
+
+
+def find_blocks(b):
+    if b[:4] != b"$VBT":
+        raise VbtError("not a VBT (missing $VBT signature)")
+    vbt_size, = struct.unpack_from("<H", b, 0x18)
+    bdb_off, = struct.unpack_from("<I", b, 0x1c)
+    if vbt_size > len(b) or bdb_off + 22 > vbt_size:
+        raise VbtError("VBT header is inconsistent")
+    if sum(b[:vbt_size]) % 256 != 0:
+        raise VbtError("VBT checksum is wrong")
+    if b[bdb_off:bdb_off + 16] != b"BIOS_DATA_BLOCK ":
+        raise VbtError("BDB signature not found")
+    bdb_hdr, bdb_size = struct.unpack_from("<HH", b, bdb_off + 18)
+    end = min(bdb_off + bdb_size, vbt_size)
+
+    blocks = {}
+    p = bdb_off + bdb_hdr
+    while p + 3 <= end:
+        bid = b[p]
+        size, = struct.unpack_from("<H", b, p + 1)
+        if bid == BDB_MIPI_SEQUENCE and p + 8 <= end and b[p + 3] >= 3:
+            size, = struct.unpack_from("<I", b, p + 4)   # as in i915 _get_blocksize()
+        data = p + 3
+        if data + size > end:
+            break
+        blocks.setdefault(bid, (data, size))
+        p = data + size
+    return blocks, vbt_size
+
+
+def panel_entry(b):
+    """Return (offset, timing tuple, panel_type) of the panel's Generic DTD entry."""
+    blocks, _ = find_blocks(b)
+    if BDB_LVDS_OPTIONS not in blocks or BDB_GENERIC_DTD not in blocks:
+        raise VbtError("VBT has no LVDS options or Generic DTD block")
+    panel_type = b[blocks[BDB_LVDS_OPTIONS][0]]
+    data, size = blocks[BDB_GENERIC_DTD]
+    entry_size, = struct.unpack_from("<H", b, data)
+    if entry_size < struct.calcsize(DTD_FMT) or panel_type >= (size - 2) // entry_size:
+        raise VbtError("panel type %d has no Generic DTD entry" % panel_type)
+    off = data + 2 + panel_type * entry_size
+    return off, struct.unpack_from(DTD_FMT, b, off), panel_type
+
+
+def state(t):
+    if t == STOCK:
+        return "stock (50 Hz)"
+    if t == PATCHED:
+        return "patched (90 Hz)"
+    return "unknown"
+
+
+def cmd_info(path):
+    b = open(path, "rb").read()
+    off, t, panel_type = panel_entry(b)
+    print("file:       %s" % path)
+    print("panel type: %d (Generic DTD entry at 0x%x)" % (panel_type, off))
+    print("timing:     %s" % describe(t))
+    print("state:      %s" % state(t))
+    return 0 if t in (STOCK, PATCHED) else 2
+
+
+def cmd_patch(src, dst):
+    b = bytearray(open(src, "rb").read())
+    off, t, _ = panel_entry(b)
+    if t not in (STOCK, PATCHED):
+        raise VbtError("unexpected panel timing, refusing to patch:\n  %s\n"
+                       "This tool only knows the Chuwi MiniBook X stock timing:\n  %s"
+                       % (describe(t), describe(STOCK)))
+    struct.pack_into(DTD_FMT, b, off, *PATCHED)
+    vbt_size, = struct.unpack_from("<H", b, 0x18)
+    b[0x1a] = 0
+    b[0x1a] = (-sum(b[:vbt_size])) & 0xff
+    # Sanity check: the result must parse and carry the patched timing.
+    if panel_entry(bytes(b))[1] != PATCHED:
+        raise VbtError("internal error: patched VBT does not verify")
+    tmp = dst + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(b)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, dst)
+    print("%s: %s -> %s" % (dst, state(t), describe(PATCHED)))
+    return 0
+
+
+def main(argv):
+    try:
+        if len(argv) >= 1 and argv[0] == "info" and len(argv) <= 2:
+            return cmd_info(argv[1] if len(argv) == 2 else default_vbt())
+        if len(argv) == 3 and argv[0] == "patch":
+            return cmd_patch(argv[1], argv[2])
+    except (OSError, VbtError, struct.error) as e:
+        print("minibook-x-vbt: %s" % e, file=sys.stderr)
+        return 1
+    print(__doc__.split("Usage:")[1].split("VBT defaults")[0].strip(), file=sys.stderr)
+    return 64
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

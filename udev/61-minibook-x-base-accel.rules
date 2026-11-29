@@ -1,0 +1,4 @@
+# Chuwi MiniBook X: second MXC4005 accelerometer (keyboard base, I2C0 0x15).
+# minibook-tablet-mode.service instantiates it; mark it as "base" so that
+# iio-sensor-proxy keeps using only the display one (i2c-MDA6655:00) for rotation.
+SUBSYSTEM=="iio", SUBSYSTEMS=="i2c", KERNELS=="[0-9]*-0015", ENV{ACCEL_LOCATION}="base"

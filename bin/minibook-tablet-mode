@@ -1,0 +1,244 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Tablet mode detection for the Chuwi MiniBook X.
+
+The machine has no tablet mode switch. Windows computes the hinge angle from
+two MXC4005 accelerometers (ACPI MDA6655, "Accelerometer with Angle
+Calculation"): one in the lid (I2C1 0x15) and one in the base (I2C0 0x15).
+Linux only binds the lid one. This service instantiates the base sensor,
+computes the hinge angle and publishes a virtual SW_TABLET_MODE switch
+(uinput). With it, libinput disables the keyboard and touchpad in tablet mode
+and GNOME enables auto-rotation and the on-screen keyboard.
+It also tells the firmware (ACPI method \\_SB.ACMK.LTSM, through the
+minibook_x_tablet kernel module), which disconnects the keyboard and switches
+its backlight off.
+
+Geometry (chip axes, "axis pointing up reads +g"):
+  lid:  y is the hinge axis; -x points from the hinge to the top edge,
+        +z points out of the screen.
+  base: y is the hinge axis with the same sign as the lid (measured: Ly ~ By),
+        -z points up, so -x points to the front (proper rotation).
+        (The ACPI GMTR/PARB matrix diag(1,-1,-1) does not match the measurements.)
+  angle = atan2(-Bz, -Bx) - atan2(-Lz, -Lx)  (0 = closed, 180 = flat, 360 = tablet)
+"""
+
+import fcntl
+import glob
+import math
+import os
+import signal
+import struct
+import sys
+import time
+
+POLL_S = 0.5
+STABLE_SAMPLES = 2          # consecutive samples needed to change mode
+MIN_IN_PLANE = 0.5          # fraction of g in the rotation plane (else: hinge vertical, unreliable)
+LAPTOP_RANGE = (45.0, 185.0)
+TABLET_RANGES = ((200.0, 360.0), (0.0, 20.0))   # 0-20: fully folded (with the lid switch open)
+
+LID_ADAPTER_FW = r"\_SB_.PC00.I2C1"
+BASE_ADAPTER_FW = r"\_SB_.PC00.I2C0"
+ACCEL_ADDR = 0x15
+STATE_FILE = "/run/minibook-tablet-mode/state"
+FW_PARAM = "/sys/module/minibook_x_tablet/parameters/tablet_mode"
+
+# uinput / evdev
+UI_SET_EVBIT = 0x40045564
+UI_SET_SWBIT = 0x4004556D
+UI_DEV_SETUP = 0x405C5503
+UI_DEV_CREATE = 0x5501
+UI_DEV_DESTROY = 0x5502
+EV_SYN, EV_SW = 0x00, 0x05
+SYN_REPORT, SW_TABLET_MODE = 0x00, 0x01
+BUS_HOST = 0x19
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def read(path):
+    with open(path) as f:
+        return f.read().strip()
+
+
+def adapter_for(fw_path):
+    for adap in glob.glob("/sys/bus/i2c/devices/i2c-*"):
+        try:
+            parent = os.path.realpath(os.path.join(adap, ".."))
+            if read(os.path.join(parent, "firmware_node", "path")) == fw_path:
+                return adap
+        except OSError:
+            continue
+    return None
+
+
+def iio_under(dev_path):
+    for d in glob.glob(os.path.join(dev_path, "iio:device*")):
+        return d
+    return None
+
+
+def find_lid():
+    for d in glob.glob("/sys/bus/iio/devices/iio:device*"):
+        parent = os.path.basename(os.path.realpath(os.path.join(d, "..")))
+        if parent.startswith("i2c-MDA6655"):
+            return d
+    return None
+
+
+def ensure_base():
+    adap = adapter_for(BASE_ADAPTER_FW)
+    if adap is None:
+        return None
+    bus = os.path.basename(adap).split("-", 1)[1]
+    client = "/sys/bus/i2c/devices/%s-%04x" % (bus, ACCEL_ADDR)
+    if not os.path.exists(client):
+        try:
+            with open(os.path.join(adap, "new_device"), "w") as f:
+                f.write("mxc4005 0x%02x\n" % ACCEL_ADDR)
+            log("Instantiated the base accelerometer at %s" % client)
+        except OSError as e:
+            log("Could not instantiate the base accelerometer: %s" % e)
+            return None
+    for _ in range(20):
+        d = iio_under(os.path.realpath(client))
+        if d:
+            return d
+        time.sleep(0.1)
+    return None
+
+
+def raw(dev):
+    return tuple(int(read(os.path.join(dev, "in_accel_%s_raw" % a))) for a in "xyz")
+
+
+def hinge_angle(lid, base):
+    lx, _, lz = lid
+    bx, _, bz = base
+    l_tot = math.sqrt(sum(v * v for v in lid)) or 1
+    b_tot = math.sqrt(sum(v * v for v in base)) or 1
+    if math.hypot(lx, lz) / l_tot < MIN_IN_PLANE or math.hypot(bx, bz) / b_tot < MIN_IN_PLANE:
+        return None
+    ang = math.degrees(math.atan2(-bz, -bx) - math.atan2(-lz, -lx))
+    return ang % 360.0
+
+
+def lid_open():
+    for p in glob.glob("/proc/acpi/button/lid/*/state"):
+        try:
+            return "open" in read(p)
+        except OSError:
+            pass
+    return True
+
+
+def classify(angle):
+    if angle is None:
+        return None
+    if LAPTOP_RANGE[0] <= angle <= LAPTOP_RANGE[1]:
+        return False
+    for lo, hi in TABLET_RANGES:
+        if lo <= angle < hi:
+            return True
+    return None
+
+
+class Switch:
+    def __init__(self):
+        self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_SW)
+        fcntl.ioctl(self.fd, UI_SET_SWBIT, SW_TABLET_MODE)
+        name = b"MiniBook X Tablet Mode Switch"
+        setup = struct.pack("HHHH80sI", BUS_HOST, 0x27C6, 0x0001, 1, name, 0)
+        fcntl.ioctl(self.fd, UI_DEV_SETUP, setup)
+        fcntl.ioctl(self.fd, UI_DEV_CREATE)
+        self.state = False
+
+    def set(self, on):
+        os.write(self.fd, struct.pack("llHHi", 0, 0, EV_SW, SW_TABLET_MODE, int(on)))
+        os.write(self.fd, struct.pack("llHHi", 0, 0, EV_SYN, SYN_REPORT, 0))
+        self.state = on
+
+    def close(self):
+        try:
+            if self.state:
+                self.set(False)
+                time.sleep(0.1)
+            fcntl.ioctl(self.fd, UI_DEV_DESTROY)
+        finally:
+            os.close(self.fd)
+
+
+def fw_set(on):
+    """Firmware tablet mode (keyboard and its backlight). Ignored if the module is missing."""
+    try:
+        with open(FW_PARAM, "w") as f:
+            f.write("1\n" if on else "0\n")
+    except OSError as e:
+        log("Warning: could not set the firmware tablet mode (%s)" % e)
+
+
+def write_state(text):
+    try:
+        os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+        with open(STATE_FILE + ".tmp", "w") as f:
+            f.write(text + "\n")
+        os.replace(STATE_FILE + ".tmp", STATE_FILE)
+    except OSError:
+        pass
+
+
+def main():
+    base = ensure_base()
+    lid = find_lid()
+    if not base or not lid:
+        log("Accelerometers missing (lid=%s base=%s); exiting" % (lid, base))
+        return 1
+    log("Lid: %s  Base: %s" % (lid, base))
+
+    sw = Switch()
+    fw_set(False)
+    stop = []
+    signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
+    signal.signal(signal.SIGINT, lambda *_: stop.append(1))
+
+    candidate, count = None, 0
+    try:
+        while not stop:
+            try:
+                # iio device numbers can change (driver rebind)
+                if not os.path.exists(lid):
+                    lid = find_lid()
+                if not os.path.exists(base):
+                    base = ensure_base()
+                l, b = raw(lid), raw(base)
+                angle = hinge_angle(l, b)
+            except (OSError, ValueError, TypeError):
+                l = b = angle = None
+
+            want = classify(angle) if lid_open() else None
+            if want is not None and want != sw.state:
+                count = count + 1 if want == candidate else 1
+                candidate = want
+                if count >= STABLE_SAMPLES:
+                    sw.set(want)
+                    fw_set(want)
+                    log("%s (angle %.0f)" % ("Tablet mode" if want else "Laptop mode", angle))
+                    count = 0
+            else:
+                candidate, count = None, 0
+
+            write_state("%s angle=%s lid=%s base=%s tablet=%d" % (
+                time.strftime("%H:%M:%S"),
+                "%.1f" % angle if angle is not None else "?", l, b, sw.state))
+            time.sleep(POLL_S)
+    finally:
+        fw_set(False)
+        sw.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
