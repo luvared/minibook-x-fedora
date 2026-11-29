@@ -165,10 +165,13 @@ than when only the pixel clock is raised. On the tested machine, two other
 timings both gave half a picture with stripes in the middle under Linux: a
 CVT reduced-blanking one (245000 kHz) and the
 [CRU preset](https://forum.chuwi.com/t/minibook-x-2023-50hz-choppy-ghosting/41613)
-that works on Windows (224640 kHz). Both change the horizontal timing. This
-timing has been in daily use with video playback and suspend/resume without
-problems. Wi-Fi was unaffected: same channel, signal and packet loss as at
-50 Hz.
+that works on Windows (224640 kHz). Both change the horizontal timing.
+
+This timing has only been in use since November 2026, so there are no
+long-term results yet. So far, video playback and suspend/resume work without
+problems. On Windows, one user reported occasional artifacts after a year at
+90 Hz (in the forum thread linked above). Wi-Fi was unaffected: same channel,
+signal and packet loss as at 50 Hz.
 
 > **Use at your own risk.** It has been tested on one unit, panels vary
 > between units, and it runs the panel above the manufacturer's setting.
