@@ -39,6 +39,10 @@ Check what is installed and active:
 sudo minibook-x-status
 ```
 
+To update, download it again the same way and run `install.sh` again. It only
+changes what is new. Each version's changes are listed under
+[Releases](https://github.com/luvared/minibook-x-fedora/releases).
+
 Remove everything (back to 50 Hz, rotated screen, no tablet mode, no
 animation):
 
