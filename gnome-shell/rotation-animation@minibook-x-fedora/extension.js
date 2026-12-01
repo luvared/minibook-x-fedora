@@ -9,11 +9,21 @@
 // orientation-lock = true) and watches the accelerometer itself. When the
 // device turns it:
 //   1. paints the current screen into a texture and covers the screen with it,
-//   2. unlocks mutter for a moment, so mutter claims the sensor, reads the new
+//      over a black backdrop,
+//   2. turns the snapshot upright for the new orientation while the shell is
+//      still idle, so that the turn itself runs at the full frame rate,
+//   3. unlocks mutter for a moment, so mutter claims the sensor, reads the new
 //      orientation and applies the rotation exactly as it normally would,
-//   3. locks mutter again as soon as the monitors have changed, and
-//   4. turns the snapshot from its old angle to upright while it fades out,
-//      over a black backdrop that fades out too and reveals the new layout.
+//   4. locks mutter again as soon as the monitors have changed, keeps the
+//      turned snapshot on screen while the shell lays itself out again for
+//      the new size (on a slow machine that takes a few hundred milliseconds,
+//      in which hardly any frames are drawn), and
+//   5. fades the snapshot out over the new layout once frames are on time
+//      again.
+// When the turn cannot be planned in advance (leaving tablet mode, where
+// mutter turns the panel back on its own, or a panel whose mounting is not
+// known yet), the snapshot is kept still until the shell has caught up and
+// then turns from its old angle to upright while it fades out.
 //
 // While the extension is enabled the user's own lock lives in its settings.
 // The Auto Rotate quick toggle and the "Lock Screen Rotation" search action
@@ -51,6 +61,13 @@ const ORIENTATION_QUARTERS = new Map([
 
 // How long to wait for mutter to rotate after unlocking it.
 const ROTATION_TIMEOUT_MS = 1000;
+// After mutter has rotated, wait for this many frames in a row that arrive
+// on time (within 1.6 refresh intervals of the previous one) before the
+// snapshot is animated away, but never longer than SETTLE_MAX_MS.
+const SETTLE_FRAMES = 4;
+const SETTLE_MAX_MS = 800;
+// The final fade takes this share of the configured duration.
+const FADE_SHARE = 0.5;
 // Delay before re-checking the orientation after the screen wakes up.
 const WAKE_DELAY_MS = 600;
 
@@ -537,11 +554,25 @@ export default class RotationAnimationExtension extends Extension {
     _onMonitorsChanged() {
         const rotation = this._rotation;
         if (rotation && !rotation.rotated) {
+            if (!rotation.triggered) {
+                // Something else changed the monitors while the snapshot
+                // was turning: give up on this turn and look again once the
+                // new state is known.
+                this._finishRotation(rotation, false);
+                this._refreshState();
+                this._syncAfterRefresh = true;
+                return;
+            }
+
             rotation.rotated = true;
+            if (rotation.timeoutId) {
+                GLib.source_remove(rotation.timeoutId);
+                rotation.timeoutId = 0;
+            }
             this._scheduleRelock();
             this._currentTransform = rotation.target;
             this._learnQuarters = rotation.quarters;
-            this._animate(rotation);
+            this._afterRotation(rotation);
         }
         this._refreshState();
     }
@@ -605,8 +636,9 @@ export default class RotationAnimationExtension extends Extension {
         });
     }
 
-    // `trigger` makes mutter rotate; `target` is the expected logical
-    // transform, or null if it is not known.
+    // `quarters` is the sensor orientation that made us rotate, or null when
+    // mutter rotates on its own; `trigger` makes mutter rotate; `target` is
+    // the expected logical transform, or null if it is not known.
     _startRotation(quarters, target, trigger) {
         const [width, height] = global.stage.get_size();
         const rotation = {
@@ -618,8 +650,11 @@ export default class RotationAnimationExtension extends Extension {
             overlay: null,
             backdrop: null,
             snapshot: null,
+            preTurns: 0, // quarter turns the snapshot made before mutter rotated
+            triggered: false,
             rotated: false,
             timeoutId: 0,
+            settleTimeline: null,
         };
         this._rotation = rotation;
 
@@ -632,14 +667,81 @@ export default class RotationAnimationExtension extends Extension {
             }
         }
 
+        const turns = this._plannedTurns(rotation);
+        if (rotation.overlay && quarters !== null && turns)
+            this._preTurn(rotation, turns, trigger);
+        else
+            this._trigger(rotation, trigger);
+    }
+
+    _plannedTurns(rotation) {
+        if (rotation.target === null || rotation.from === null)
+            return null;
+        return mod4(rotation.target - rotation.from);
+    }
+
+    // Clutter angle that makes the old picture, shown in the new layout,
+    // look exactly as it did before the rotation. Transform k draws the
+    // picture k quarter turns counter-clockwise on the panel, so the old
+    // picture must start (new - old) quarter turns clockwise, which is a
+    // positive rotation-angle-z.
+    _turnAngle(turns) {
+        const angle = [0, 90, 180, -90][turns];
+        return this._settings.get_boolean('invert-direction') ? -angle : angle;
+    }
+
+    // Turn the snapshot, in the old layout, to where it will be upright in
+    // the new one, then let mutter rotate.
+    _preTurn(rotation, turns, trigger) {
+        const {snapshot, width, height} = rotation;
+        const scale = turns % 2 === 1
+            ? Math.min(width, height) / Math.max(width, height) : 1;
+
+        snapshot.set_pivot_point(0.5, 0.5);
+        snapshot.ease({
+            rotation_angle_z: -this._turnAngle(turns),
+            scale_x: scale,
+            scale_y: scale,
+            duration: this._settings.get_int('duration'),
+            mode: Clutter.AnimationMode.EASE_IN_OUT_CUBIC,
+            onStopped: isFinished => {
+                if (!isFinished || this._rotation !== rotation)
+                    return;
+
+                rotation.preTurns = turns;
+                // The device may have turned on while the snapshot did;
+                // mutter will apply whatever the sensor says now.
+                const quarters = this._orientationQuarters();
+                if (quarters !== null && quarters !== rotation.quarters) {
+                    rotation.quarters = quarters;
+                    rotation.target = this._predictTransform(quarters);
+                }
+                if (rotation.target === rotation.from) {
+                    // Turned back: nothing for mutter to do.
+                    this._fadeOut(rotation);
+                    return;
+                }
+                this._trigger(rotation, trigger);
+            },
+        });
+    }
+
+    _trigger(rotation, trigger) {
+        rotation.triggered = true;
         rotation.timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT,
             ROTATION_TIMEOUT_MS, () => {
                 rotation.timeoutId = 0;
                 if (!rotation.rotated) {
                     // Mutter had nothing to do; do not try this again until
                     // something changes.
-                    this._skip = {quarters, transform: this._currentTransform};
-                    this._finishRotation(rotation);
+                    this._skip = {
+                        quarters: rotation.quarters,
+                        transform: this._currentTransform,
+                    };
+                    if (rotation.preTurns)
+                        this._fadeOut(rotation);
+                    else
+                        this._finishRotation(rotation);
                 }
                 return GLib.SOURCE_REMOVE;
             });
@@ -655,10 +757,14 @@ export default class RotationAnimationExtension extends Extension {
             new Mtk.Rectangle({x: 0, y: 0, width, height}),
             scale, global.stage.get_color_state(), Clutter.PaintFlag.NO_CURSORS);
 
+        // Drawn offscreen while it is semi-transparent, so that fading it
+        // out cross-fades the whole picture (snapshot and black borders)
+        // into the new layout.
         const overlay = new Clutter.Actor({
             name: 'rotation-animation-overlay',
             width,
             height,
+            offscreen_redirect: Clutter.OffscreenRedirect.AUTOMATIC_FOR_OPACITY,
         });
         const backdrop = new St.Widget({
             style: 'background-color: black;',
@@ -685,7 +791,9 @@ export default class RotationAnimationExtension extends Extension {
         rotation.snapshot = null;
     }
 
-    _animate(rotation) {
+    // Mutter has rotated: put the snapshot where it shows the same picture in
+    // the new layout, and animate it away once the shell has caught up.
+    _afterRotation(rotation) {
         const {overlay, backdrop, snapshot} = rotation;
         if (!overlay) {
             this._finishRotation(rotation);
@@ -701,41 +809,100 @@ export default class RotationAnimationExtension extends Extension {
 
         // Quarter turns from the old logical transform to the new one, if
         // known and consistent with how the screen size changed.
-        let turns = null;
-        if (rotation.target !== null && rotation.from !== null)
-            turns = mod4(rotation.target - rotation.from);
+        let turns = this._plannedTurns(rotation);
         const oldLandscape = rotation.width > rotation.height;
         const newLandscape = width > height;
         if (turns !== null && rotation.width !== rotation.height &&
             (turns % 2 === 1) !== (oldLandscape !== newLandscape))
             turns = null;
 
-        const duration = this._settings.get_int('duration');
-        const done = () => this._finishRotation(rotation);
+        if (rotation.preTurns) {
+            if (turns === rotation.preTurns) {
+                // Already upright for the new layout; keep its scale.
+                snapshot.rotation_angle_z = 0;
+            } else {
+                // Mutter turned some other way: the snapshot is wrong now.
+                snapshot.hide();
+            }
+            this._waitForSettle(rotation, () => this._fadeOut(rotation));
+            return;
+        }
 
         if (turns === null || turns === 0) {
             // Direction unknown: fade in from black.
             snapshot.hide();
-            backdrop.ease({
-                opacity: 0,
-                duration: duration * 0.6,
-                mode: Clutter.AnimationMode.EASE_OUT_QUAD,
-                onStopped: done,
-            });
+            this._waitForSettle(rotation, () => this._fadeOut(rotation));
             return;
         }
 
-        // Transform k draws the picture k quarter turns counter-clockwise on
-        // the panel. To look exactly as before, the old picture must start
-        // (new - old) quarter turns clockwise, which is a positive
-        // rotation-angle-z in Clutter.
-        let angle = [0, 90, 180, -90][turns];
-        if (this._settings.get_boolean('invert-direction'))
-            angle = -angle;
+        // Hold the old picture exactly where it was, then turn it.
+        const angle = this._turnAngle(turns);
+        snapshot.rotation_angle_z = angle;
+        this._waitForSettle(rotation,
+            () => this._turnAndFade(rotation, turns, width, height));
+    }
+
+    // Right after a rotation the shell, the extensions and the applications
+    // lay everything out again for the new size, and the compositor hardly
+    // draws any frames until they are done. Call `callback` once frames come
+    // on time again (or SETTLE_MAX_MS have passed), so that the animation
+    // that follows is not stuck in that work.
+    _waitForSettle(rotation, callback) {
+        const {overlay} = rotation;
+        let rate = 0;
+        try {
+            rate = global.stage.peek_stage_views()?.[0]?.get_refresh_rate() ?? 0;
+        } catch (e) {
+            console.debug(`${LOG_PREFIX}: no refresh rate: ${e.message}`);
+        }
+        if (!(rate > 0))
+            rate = 60;
+        const limitUs = 1.6 * 1e6 / rate;
+        const start = GLib.get_monotonic_time();
+        let last = 0;
+        let onTime = 0;
+
+        const timeline = new Clutter.Timeline({
+            actor: overlay,
+            duration: SETTLE_MAX_MS + 1000,
+        });
+        rotation.settleTimeline = timeline;
+        timeline.connect('new-frame', () => {
+            const now = GLib.get_monotonic_time();
+            onTime = last && now - last <= limitUs ? onTime + 1 : 0;
+            last = now;
+            if (onTime < SETTLE_FRAMES && now - start < SETTLE_MAX_MS * 1000) {
+                // Draw real frames, so that their timing is measured.
+                overlay.queue_redraw();
+                return;
+            }
+
+            timeline.stop();
+            if (rotation.settleTimeline === timeline)
+                rotation.settleTimeline = null;
+            if (this._rotation === rotation)
+                callback();
+        });
+        timeline.start();
+    }
+
+    _fadeOut(rotation) {
+        rotation.overlay.ease({
+            opacity: 0,
+            duration: this._settings.get_int('duration') * FADE_SHARE,
+            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+            onStopped: () => this._finishRotation(rotation),
+        });
+    }
+
+    // Turn the old picture from its old angle to upright while it fades out,
+    // over a black backdrop that fades out too and reveals the new layout.
+    _turnAndFade(rotation, turns, width, height) {
+        const {backdrop, snapshot} = rotation;
+        const duration = this._settings.get_int('duration');
         const scale = turns % 2 === 1
             ? Math.min(width / rotation.width, height / rotation.height) : 1;
 
-        snapshot.rotation_angle_z = angle;
         snapshot.ease({
             rotation_angle_z: 0,
             scale_x: scale,
@@ -754,7 +921,7 @@ export default class RotationAnimationExtension extends Extension {
             delay: duration * 0.25,
             duration: duration * 0.75,
             mode: Clutter.AnimationMode.EASE_IN_OUT_QUAD,
-            onStopped: done,
+            onStopped: () => this._finishRotation(rotation),
         });
     }
 
@@ -767,6 +934,8 @@ export default class RotationAnimationExtension extends Extension {
             GLib.source_remove(rotation.timeoutId);
             rotation.timeoutId = 0;
         }
+        rotation.settleTimeline?.stop();
+        rotation.settleTimeline = null;
         this._destroyOverlay(rotation);
         this._relockMutter();
         if (resync)
