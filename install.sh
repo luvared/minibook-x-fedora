@@ -19,12 +19,13 @@ ORIENTATION_ARGS=(video=DSI-1:panel_orientation=right_side_up
                   video=Unknown-1:panel_orientation=right_side_up)
 DKMS_NAME=minibook-x-tablet
 DKMS_VER=1.1
-EXT_UUID=rotation-animation@minibook-x-fedora
-EXT_DIR=/usr/local/share/gnome-shell/extensions/$EXT_UUID
-EXT_SCHEMA=org.gnome.shell.extensions.rotation-animation
+EXT_ROOT=/usr/local/share/gnome-shell/extensions
+ANIM_UUID=rotation-animation@minibook-x-fedora
+OSK_UUID=osk-backspace-fix@minibook-x-fedora
 
 want_90hz=ask
 want_anim=ask
+want_osk=yes
 assume_yes=0
 reboot_needed=0
 relogin_needed=0
@@ -40,6 +41,8 @@ Usage: sudo $0 [options]
   --rotation-animation     install the rotation animation (the default)
   --no-rotation-animation  do not install the rotation animation
                            (an existing one is kept)
+  --no-osk-fix             do not install the on-screen keyboard fix
+                           (an existing one is kept)
   --yes                    do not ask (90 Hz is only added with --90hz)
   -h, --help               show this help
 EOF
@@ -52,6 +55,7 @@ while [[ $# -gt 0 ]]; do
 	--no-90hz) want_90hz=no ;;
 	--rotation-animation) want_anim=yes ;;
 	--no-rotation-animation) want_anim=no ;;
+	--no-osk-fix) want_osk=no ;;
 	--yes|-y) assume_yes=1 ;;
 	-h|--help) usage; exit 0 ;;
 	*) echo "Unknown option: $1" >&2; usage >&2; exit 64 ;;
@@ -102,6 +106,60 @@ as_session_user() {
 		DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$@"
 }
 
+# install_extension UUID NAME: install a GNOME Shell extension from this
+# repository for all users and enable it for the user who ran sudo.
+# Skipped when the running GNOME version is not one the extension supports.
+install_extension() {
+	local uuid=$1 name=$2
+	local src=$SRC/gnome-shell/$1 dest=$EXT_ROOT/$1
+	local shell_ver supported changed=0 f rel result home
+	shell_ver=$(gnome-shell --version 2>/dev/null | grep -o '[0-9]\+' | head -n 1 || true)
+	supported=$(python3 -I -c 'import json, sys; print(" ".join(json.load(open(sys.argv[1]))["shell-version"]))' "$src/metadata.json")
+	if [[ -z $shell_ver ]]; then
+		warn "GNOME Shell is not installed, so the $name was skipped."
+		return 0
+	elif [[ " $supported " != *" $shell_ver "* ]]; then
+		warn "the $name is made for GNOME $supported and this is GNOME $shell_ver, so it was skipped."
+		return 0
+	fi
+
+	while IFS= read -r -d '' f; do
+		rel=${f#"$src"/}
+		install_file "$f" "$dest/$rel" 0644 && changed=1
+	done < <(find "$src" -type f -print0 | sort -z)
+	# Files an older version installed that this one no longer has.
+	while IFS= read -r -d '' f; do
+		rel=${f#"$dest"/}
+		[[ $rel == schemas/gschemas.compiled || -e $src/$rel ]] && continue
+		remove_file "$f"; changed=1
+	done < <(find "$dest" -type f -print0 2>/dev/null)
+	if [[ -d $dest/schemas ]] && [[ $changed -eq 1 || ! -f $dest/schemas/gschemas.compiled ]]; then
+		glib-compile-schemas "$dest/schemas"
+	fi
+	if [[ $changed -eq 1 ]]; then
+		relogin_needed=1
+	else
+		info "already up to date"
+	fi
+
+	# A copy in the user's own extension folder would be loaded instead.
+	if [[ -n $session_user ]]; then
+		home=$(getent passwd "$session_user" | cut -d: -f6)
+		if [[ -d $home/.local/share/gnome-shell/extensions/$uuid ]]; then
+			warn "$home/.local/share/gnome-shell/extensions/$uuid is loaded instead of the copy installed here."
+			warn "Delete that folder, then log out and back in."
+		fi
+	fi
+
+	if result=$(as_session_user python3 -I - enable "$uuid" <"$SRC/lib/gnome_ext.py" 2>&1); then
+		info "$result for $session_user"
+		[[ $result == enabled ]] && relogin_needed=1
+	else
+		info "To turn it on, log in to GNOME and run: gnome-extensions enable $uuid"
+	fi
+	return 0
+}
+
 # ---------------------------------------------------------------- checks
 
 [[ $EUID -eq 0 ]] || die "run as root: sudo $0 $*"
@@ -126,6 +184,7 @@ This installs:
   - tablet mode (hinge angle), which also switches off the keyboard and its light
   - correct screen orientation after suspend
   - optionally: the panel at 90 Hz instead of 50 Hz
+  - a fix for the GNOME on-screen keyboard (delete key that keeps deleting)
   - optionally: an animated screen rotation in GNOME (turn and fade)
 EOF
 
@@ -311,48 +370,21 @@ fi
 
 # ---------------------------------------------------------------- 7. rotation animation
 
-ext_src=$SRC/gnome-shell/$EXT_UUID
 if [[ $want_anim == yes ]]; then
 	step "Rotation animation (GNOME Shell extension)"
-	shell_ver=$(gnome-shell --version 2>/dev/null | grep -o '[0-9]\+' | head -n 1 || true)
-	supported=$(python3 -I -c 'import json, sys; print(" ".join(json.load(open(sys.argv[1]))["shell-version"]))' "$ext_src/metadata.json")
-	if [[ -z $shell_ver ]]; then
-		warn "GNOME Shell is not installed, so the rotation animation was skipped."
-	elif [[ " $supported " != *" $shell_ver "* ]]; then
-		warn "the rotation animation is made for GNOME $supported and this is GNOME $shell_ver, so it was skipped."
-	else
-		ext_changed=0
-		install_file "$ext_src/extension.js" "$EXT_DIR/extension.js" 0644 && ext_changed=1
-		install_file "$ext_src/metadata.json" "$EXT_DIR/metadata.json" 0644 && ext_changed=1
-		install_file "$ext_src/schemas/$EXT_SCHEMA.gschema.xml" "$EXT_DIR/schemas/$EXT_SCHEMA.gschema.xml" 0644 && ext_changed=1
-		if [[ $ext_changed -eq 1 || ! -f $EXT_DIR/schemas/gschemas.compiled ]]; then
-			glib-compile-schemas "$EXT_DIR/schemas"
-		fi
-		if [[ $ext_changed -eq 1 ]]; then
-			relogin_needed=1
-		else
-			info "already up to date"
-		fi
-
-		# A copy in the user's own extension folder would be loaded instead.
-		if [[ -n $session_user ]]; then
-			home=$(getent passwd "$session_user" | cut -d: -f6)
-			old=$home/.local/share/gnome-shell/extensions/$EXT_UUID
-			if [[ -d $old ]]; then
-				warn "$old is loaded instead of the copy installed here."
-				warn "Delete that folder, then log out and back in."
-			fi
-		fi
-
-		if result=$(as_session_user python3 -I - enable "$EXT_UUID" <"$SRC/lib/gnome_ext.py" 2>&1); then
-			info "$result for $session_user"
-			[[ $result == enabled ]] && relogin_needed=1
-		else
-			info "To turn it on, log in to GNOME and run: gnome-extensions enable $EXT_UUID"
-		fi
-	fi
-elif [[ -d $EXT_DIR ]]; then
+	install_extension "$ANIM_UUID" "rotation animation"
+elif [[ -d $EXT_ROOT/$ANIM_UUID ]]; then
 	step "Rotation animation"
+	info "kept as it is. uninstall.sh removes it."
+fi
+
+# ---------------------------------------------------------------- 8. on-screen keyboard
+
+if [[ $want_osk == yes ]]; then
+	step "On-screen keyboard fix (GNOME Shell extension)"
+	install_extension "$OSK_UUID" "on-screen keyboard fix"
+elif [[ -d $EXT_ROOT/$OSK_UUID ]]; then
+	step "On-screen keyboard fix"
 	info "kept as it is. uninstall.sh removes it."
 fi
 
@@ -362,7 +394,7 @@ step "Done"
 if [[ $reboot_needed -eq 1 ]]; then
 	info "Reboot to finish (the orientation and refresh rate are set at boot)."
 elif [[ $relogin_needed -eq 1 ]]; then
-	info "Log out and back in to start the rotation animation."
+	info "Log out and back in to load the new GNOME Shell extensions."
 else
 	info "Everything is active. No reboot needed."
 fi

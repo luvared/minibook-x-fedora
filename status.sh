@@ -66,10 +66,6 @@ else
 	note "panel mode" "run with sudo to read it"
 fi
 
-echo
-echo "Rotation animation"
-ext_uuid=rotation-animation@minibook-x-fedora
-ext_dir=/usr/local/share/gnome-shell/extensions/$ext_uuid
 user=${SUDO_USER:-$(id -un)}
 uid=$(id -u "$user")
 bus=unix:path=/run/user/$uid/bus
@@ -78,13 +74,23 @@ if [[ $EUID -eq 0 ]]; then
 else
 	as_user=(env DBUS_SESSION_BUS_ADDRESS="$bus")
 fi
-if [[ -f $ext_dir/metadata.json ]]; then
-	ok "extension" "installed in $ext_dir"
-else
-	note "extension" "not installed (optional)"
-fi
+enabled=""
 if [[ $user != root && -S /run/user/$uid/bus ]]; then
 	enabled=$("${as_user[@]}" gsettings get org.gnome.shell enabled-extensions 2>/dev/null)
+fi
+
+# extension_status UUID TITLE: one section about a GNOME Shell extension.
+extension_status() {
+	local ext_uuid=$1 ext_dir=/usr/local/share/gnome-shell/extensions/$1 ext_info state path version
+	echo
+	echo "$2"
+	if [[ -f $ext_dir/metadata.json ]]; then
+		version=$(sed -n 's/^ *"version-name": *"\([^"]*\)".*/\1/p' "$ext_dir/metadata.json")
+		ok "extension" "installed in $ext_dir${version:+ (version $version)}"
+	else
+		note "extension" "not installed (optional)"
+	fi
+	[[ $user != root && -S /run/user/$uid/bus ]] || return 0
 	ext_info=$("${as_user[@]}" gnome-extensions info "$ext_uuid" 2>/dev/null)
 	state=$(sed -n 's/^ *State: //p' <<<"$ext_info")
 	path=$(sed -n 's/^ *Path: //p' <<<"$ext_info")
@@ -104,6 +110,10 @@ if [[ $user != root && -S /run/user/$uid/bus ]]; then
 	elif [[ -z $state ]]; then
 		note "for $user" "enabled, starts at the next login"
 	else
-		bad "for $user" "enabled but $state (see: journalctl -b /usr/bin/gnome-shell | grep -i rotation)"
+		bad "for $user" "enabled but $state (see: journalctl -b /usr/bin/gnome-shell | grep -i ${ext_uuid%%@*})"
 	fi
-fi
+	return 0
+}
+
+extension_status rotation-animation@minibook-x-fedora "Rotation animation"
+extension_status osk-backspace-fix@minibook-x-fedora "On-screen keyboard fix"

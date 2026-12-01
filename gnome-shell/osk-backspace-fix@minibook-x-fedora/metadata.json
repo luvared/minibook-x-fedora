@@ -1,0 +1,14 @@
+{
+  "uuid": "osk-backspace-fix@minibook-x-fedora",
+  "name": "OSK Backspace Fix",
+  "description": "Fixes the on-screen keyboard's delete key, which keeps deleting (or keeps repeating BackSpace with the error bell) after a long press until it is tapped again (gnome-shell issue #7485), and stops the keyboard from leaving handlers behind when touch mode ends.",
+  "shell-version": [
+    "51"
+  ],
+  "session-modes": [
+    "user",
+    "unlock-dialog"
+  ],
+  "version-name": "1.0",
+  "url": "https://github.com/luvared/minibook-x-fedora"
+}

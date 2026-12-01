@@ -23,14 +23,16 @@ sudo ./minibook-x-fedora-main/install.sh
 ```
 
 The script shows what it will do and asks about the two options (90 Hz, off by
-default, and the rotation animation, on by default). To install everything
-including 90 Hz without questions:
+default, and the rotation animation, on by default). The on-screen keyboard
+fix is always installed on GNOME 51 (`--no-osk-fix` skips it). To install
+everything including 90 Hz without questions:
 
 ```sh
 sudo ./minibook-x-fedora-main/install.sh --all
 ```
 
-Then reboot (or, if only the rotation animation changed, log out and back in).
+Then reboot (or, if only the GNOME Shell extensions changed, log out and back
+in).
 In GNOME, Settings > Displays > Scale 150% suits the 10.5" screen.
 
 Check what is installed and active:
@@ -43,8 +45,8 @@ To update, download it again the same way and run `install.sh` again. It only
 changes what is new. Each version's changes are listed under
 [Releases](https://github.com/luvared/minibook-x-fedora/releases).
 
-Remove everything (back to 50 Hz, rotated screen, no tablet mode, no
-animation):
+Remove everything (back to 50 Hz, rotated screen, no tablet mode, no GNOME
+Shell extensions):
 
 ```sh
 sudo ./minibook-x-fedora-main/uninstall.sh
@@ -64,7 +66,9 @@ Reports from other variants (N150, other BIOS versions) are welcome: open an
 issue with the output of `sudo minibook-x-status`.
 
 Already working without changes on this machine: touchscreen, audio, microphone,
-webcam, Fn keys, Wi-Fi, Bluetooth, battery, on-screen keyboard.
+webcam, Fn keys, Wi-Fi, Bluetooth, battery. The on-screen keyboard works too,
+apart from a GNOME bug in its delete key (see
+[On-screen keyboard fix](#on-screen-keyboard-fix)).
 
 ## What it changes
 
@@ -190,19 +194,23 @@ You can inspect any VBT with `sudo minibook-x-vbt info`.
 
 GNOME switches to the new orientation at once. The
 `rotation-animation@minibook-x-fedora` GNOME Shell extension animates it
-instead: the old picture turns from its old angle to upright and shrinks to
-fit while it fades out over black, revealing the new layout (450 ms). Leaving
-tablet mode is animated as well.
+instead: the old picture turns to the new orientation and shrinks to fit
+(450 ms), and once GNOME has laid itself out for the new screen size it fades
+away and reveals the new layout. Leaving tablet mode is animated as well.
 
 Mutter applies a rotation as soon as the accelerometer reports it, so by the
 time the shell hears about it the old picture is already gone. The extension
 therefore keeps mutter's own auto-rotation locked
 (`org.gnome.settings-daemon.peripherals.touchscreen orientation-lock`) and
 watches the accelerometer itself. On every turn it takes a snapshot of the
-screen, covers the screen with it, unlocks mutter just long enough for mutter
-to rotate exactly as it normally would, locks it again and animates the
-snapshot away. It only does this in tablet mode, which is the only time GNOME
-rotates the screen.
+screen, covers the screen with it and turns the snapshot while the shell is
+still idle, so the turn runs at the full frame rate. Only then does it unlock
+mutter, just long enough for mutter to rotate exactly as it normally would,
+and lock it again. Laying out the shell and the windows for the new size
+takes a few hundred milliseconds on the N100, during which hardly any frames
+are drawn; the turned snapshot stays on screen meanwhile, and the cross-fade
+starts once frames arrive on time again. It only does this in tablet mode,
+which is the only time GNOME rotates the screen.
 
 What stays the same:
 
@@ -229,13 +237,36 @@ gsettings --schemadir "$ext" set org.gnome.shell.extensions.rotation-animation d
 gsettings --schemadir "$ext" set org.gnome.shell.extensions.rotation-animation invert-direction true
 ```
 
-`duration` is in milliseconds (0-3000). `invert-direction` turns the picture
+`duration` is the turn in milliseconds (0-3000); the final fade takes half of
+it. `invert-direction` turns the picture
 the other way round. `panel-offset` is learned by itself after the first turn
 (3 on this panel).
 
 If the extension folder is ever deleted by hand while the extension is
 enabled, Auto Rotate may look switched off at the next login: switch it on
 again in the quick settings.
+
+### On-screen keyboard fix
+
+GNOME 51 has a bug in the on-screen keyboard
+([gnome-shell#7485](https://gitlab.gnome.org/GNOME/gnome-shell/-/issues/7485)):
+after a long press on the delete key, lifting the finger does not stop it.
+The text keeps being deleted, including anything typed afterwards, and in
+terminals the key keeps repeating BackSpace with the error bell. Only another
+tap on delete stops it. The cause: the long press starts continuous deletion,
+but only the key's "released" signal stops it, and that signal never comes
+once the long press has cancelled the click.
+
+The `osk-backspace-fix@minibook-x-fedora` extension stops the deletion when
+the long-press gesture ends. It also fixes a second problem in the same code:
+when GNOME leaves touch mode (folding back from tablet mode) it destroys the
+keyboard but leaves two of its handlers connected, which then fill the
+journal with "has been already disposed" errors on every text change.
+
+It adds nothing to the screen and has no settings. It needs GNOME 51 (it
+relies on GNOME's own keyboard code); the installer skips it on other
+versions, and it can be switched off in the Extensions app. It stays on for
+the lock screen, where the on-screen keyboard types the password.
 
 ## Files
 
@@ -252,6 +283,7 @@ again in the quick settings.
 | `/usr/lib/firmware/minibook-x/` | patched and factory VBT (90 Hz only) |
 | `/etc/dracut.conf.d/minibook-x-vbt.conf` | puts the VBT in the initramfs (90 Hz only) |
 | `/usr/local/share/gnome-shell/extensions/rotation-animation@minibook-x-fedora/` | rotation animation (optional) |
+| `/usr/local/share/gnome-shell/extensions/osk-backspace-fix@minibook-x-fedora/` | on-screen keyboard fix |
 
 ## Related projects
 

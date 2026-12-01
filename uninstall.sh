@@ -11,8 +11,9 @@ set -euo pipefail
 
 SRC=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 DKMS_NAME=minibook-x-tablet
-EXT_UUID=rotation-animation@minibook-x-fedora
-EXT_DIR=/usr/local/share/gnome-shell/extensions/$EXT_UUID
+EXT_ROOT=/usr/local/share/gnome-shell/extensions
+ANIM_UUID=rotation-animation@minibook-x-fedora
+OSK_UUID=osk-backspace-fix@minibook-x-fedora
 
 assume_yes=0
 case ${1:-} in
@@ -46,27 +47,33 @@ as_session_user() {
 if [[ $assume_yes -eq 0 ]]; then
 	cat <<EOF
 This removes the Chuwi MiniBook X fixes: screen orientation, accelerometer
-settings, tablet mode, the suspend fix, the 90 Hz panel setting and the
-rotation animation.
+settings, tablet mode, the suspend fix, the 90 Hz panel setting, the
+rotation animation and the on-screen keyboard fix.
 After the reboot the screen will be rotated and the panel back at 50 Hz.
 EOF
 	read -r -p "Continue? [y/N] " reply </dev/tty || reply=""
 	[[ $reply == [yY]* ]] || exit 0
 fi
 
-step "Rotation animation"
-if [[ -d $EXT_DIR ]]; then
-	# Switch it off first: the running shell then hands auto-rotation back.
-	if result=$(as_session_user python3 -I - disable "$EXT_UUID" "$EXT_DIR/schemas" <"$SRC/lib/gnome_ext.py" 2>&1); then
+for uuid in "$ANIM_UUID" "$OSK_UUID"; do
+	dir=$EXT_ROOT/$uuid
+	if [[ $uuid == "$ANIM_UUID" ]]; then step "Rotation animation"; else step "On-screen keyboard fix"; fi
+	if [[ ! -d $dir ]]; then
+		info "not installed"
+		continue
+	fi
+	# Switch it off first: a running shell then undoes what the extension
+	# changed (the rotation animation hands auto-rotation back).
+	args=(disable "$uuid")
+	[[ -d $dir/schemas ]] && args+=("$dir/schemas")
+	if result=$(as_session_user python3 -I - "${args[@]}" <"$SRC/lib/gnome_ext.py" 2>&1); then
 		info "$result for $session_user"
-	else
+	elif [[ $uuid == "$ANIM_UUID" ]]; then
 		info "If Auto Rotate is off at the next login, switch it on again in the quick settings."
 	fi
-	remove_file "$EXT_DIR"
-	rmdir /usr/local/share/gnome-shell/extensions /usr/local/share/gnome-shell 2>/dev/null || true
-else
-	info "not installed"
-fi
+	remove_file "$dir"
+done
+rmdir "$EXT_ROOT" /usr/local/share/gnome-shell 2>/dev/null || true
 
 step "Services"
 for unit in minibook-tablet-mode.service iio-sensor-proxy-sleep.service; do
