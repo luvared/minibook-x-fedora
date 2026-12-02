@@ -171,6 +171,12 @@ CVT reduced-blanking one (245000 kHz) and the
 [CRU preset](https://forum.chuwi.com/t/minibook-x-2023-50hz-choppy-ghosting/41613)
 that works on Windows (224640 kHz). Both change the horizontal timing.
 
+On other distributions, the VBT patcher in
+[fstanis/chuwi-minibook](https://github.com/fstanis/chuwi-minibook) can
+shorten the front porch the same way since December 2026:
+`update-vbt-clock 90 --vfp 41` gives 227669 kHz instead of 227673 kHz, also
+90.0 Hz (see its `docs/vbt-patch.md`).
+
 This timing has only been in use since November 2026, so there are no
 long-term results yet. So far, video playback and suspend/resume work without
 problems. On Windows, one user reported occasional artifacts after a year at
